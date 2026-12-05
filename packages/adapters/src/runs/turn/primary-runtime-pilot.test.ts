@@ -161,7 +161,15 @@ it("builds a fresh group request from the exact source, with no history, reply q
         },
       },
     },
-    select: { id: true, threadId: true, botId: true, runId: true, clientNonce: true, blocks: true },
+    select: {
+      id: true,
+      threadId: true,
+      seq: true,
+      botId: true,
+      runId: true,
+      clientNonce: true,
+      blocks: true,
+    },
   });
   await expect(
     pilotGroupRequest(prisma as never, {
@@ -180,10 +188,88 @@ it("builds a fresh group request from the exact source, with no history, reply q
   await expect(pilotGroupRequest(prisma as never, input)).rejects.toThrow("addressed text");
 });
 
+it("loads scoped continuity only after the current owner message is validated", async () => {
+  vi.stubEnv("PRIMARY_RUNTIME_PILOT_BOT_IDS", run.botId);
+  vi.stubEnv("PRIMARY_RUNTIME_PILOT_GROUP_BOT_IDS", run.botId);
+  vi.stubEnv("PRIMARY_RUNTIME_PILOT_GROUP_CONTINUITY_BOT_IDS", "");
+  const prisma = {
+    message: {
+      findFirst: vi.fn().mockResolvedValue({
+        seq: 17,
+        blocks: [{ kind: "text", text: "Current request" }],
+      }),
+      findMany: vi.fn().mockResolvedValue([
+        {
+          id: "old-answer",
+          threadId: "thread",
+          runId: "old-run",
+          seq: 15,
+          blocks: [{ kind: "text", text: "Earlier answer" }],
+        },
+      ]),
+    },
+    run: {
+      findMany: vi.fn().mockResolvedValue([
+        {
+          id: "old-run",
+          sourceMessage: {
+            id: "old-question",
+            threadId: "thread",
+            seq: 14,
+            blocks: [{ kind: "text", text: "Earlier question" }],
+          },
+        },
+      ]),
+    },
+  };
+  const input = {
+    run: {
+      ...run,
+      id: "now",
+      userId: "owner",
+      spaceId: "space",
+      threadId: "thread",
+      sourceMessageId: "current",
+    },
+    thread: { id: "thread", botId: null, groupId: "group", externalConversationId: null },
+    model,
+    onUsage: undefined,
+    redactions: [],
+  };
+  await expect(pilotGroupRequest(prisma as never, input)).resolves.toMatchObject({ history: [] });
+  expect(prisma.run.findMany).not.toHaveBeenCalled();
+  vi.stubEnv("PRIMARY_RUNTIME_PILOT_GROUP_CONTINUITY_BOT_IDS", run.botId);
+  await expect(pilotGroupRequest(prisma as never, input)).resolves.toMatchObject({
+    prompt: "Current request",
+    history: [
+      { id: "old-question", role: "user", content: "Earlier question" },
+      { id: "old-answer", role: "assistant", content: "Earlier answer" },
+    ],
+  });
+  expect(prisma.run.findMany).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: expect.objectContaining({
+        botId: run.botId,
+        userId: "owner",
+        threadId: "thread",
+        modelCredentialId: "key-a",
+        sourceMessage: expect.objectContaining({ seq: { lt: 17 } }),
+      }),
+    }),
+  );
+
+  // A stale queued turn might no longer resolve an authorized current message.
+  prisma.message.findFirst.mockResolvedValueOnce(null);
+  await expect(pilotGroupRequest(prisma as never, input)).rejects.toThrow("addressed text");
+  expect(prisma.run.findMany).toHaveBeenCalledTimes(1);
+  expect(prisma.message.findMany).toHaveBeenCalledTimes(1);
+});
+
 it("projects only a genuine first handoff after rechecking the live sender and origin", async () => {
   vi.stubEnv("PRIMARY_RUNTIME_PILOT_BOT_IDS", run.botId);
   vi.stubEnv("PRIMARY_RUNTIME_PILOT_GROUP_BOT_IDS", run.botId);
   vi.stubEnv("PRIMARY_RUNTIME_PILOT_HANDOFF_BOT_IDS", run.botId);
+  vi.stubEnv("PRIMARY_RUNTIME_PILOT_GROUP_CONTINUITY_BOT_IDS", run.botId);
   const input = {
     run: {
       ...run,
