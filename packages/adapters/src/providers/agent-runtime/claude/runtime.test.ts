@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -8,6 +9,8 @@ import { expect, it, vi } from "vitest";
 import { parseModelSecret, serializeModelSecret } from "../../../models/model-secret.js";
 import { connectionModelSettings } from "../../../models/model-settings.js";
 import { createNativeTextRuntime, createTextRuntime } from "./runtime.js";
+import type { NativeTextSessionSnapshot, NativeTextSessionTurn } from "./text-session.js";
+import { NATIVE_TEXT_PROJECT } from "./text-session.js";
 
 function request(runId: string, apiKey: string): AgentRunRequest {
   return {
@@ -30,10 +33,7 @@ async function collect(events: AsyncIterable<AgentRuntimeEvent>) {
 
 type SeenMessage = { key: string | undefined; body: Record<string, unknown> };
 
-async function withTextRuntimeFixture(
-  run: (runtime: AgentRuntime, seen: SeenMessage[]) => Promise<void>,
-  useLauncher = false,
-) {
+async function offlineApi() {
   const seen: SeenMessage[] = [];
   const server = createServer(async (req, res) => {
     if (!req.url?.startsWith("/v1/messages")) {
@@ -76,6 +76,14 @@ async function withTextRuntimeFixture(
     );
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { seen, server };
+}
+
+async function withTextRuntimeFixture(
+  run: (runtime: AgentRuntime, seen: SeenMessage[]) => Promise<void>,
+  useLauncher = false,
+) {
+  const { seen, server } = await offlineApi();
   let launcherDir: string | undefined;
   try {
     const addr = server.address();
@@ -251,6 +259,213 @@ it("stops the actual SDK while the upstream request is still open", async () => 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 15_000);
+
+it("restores an exact native session in a fresh process without replaying app history", async () => {
+  const { seen, server } = await offlineApi();
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("Fixture listener is unavailable");
+  let dropTranscript = false;
+  let omitUserText: string | undefined;
+  let fixtureSessionId: string | undefined;
+  const removedUserRecords: string[] = [];
+  const spawned: Array<{ cwd: string | undefined; pid: number | undefined }> = [];
+  const start: Parameters<typeof createTextRuntime>[0] = (options, maxTokens) => {
+    const child = spawn(options.command, options.args, {
+      cwd: options.cwd,
+      env: {
+        ...options.env,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${addr.port}`,
+        ...(maxTokens !== undefined ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}),
+      },
+      signal: options.signal,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const cwd = options.cwd;
+    if (dropTranscript && cwd) {
+      child.once("exit", () => rmSync(join(cwd, "projects"), { recursive: true, force: true }));
+    }
+    if (cwd && fixtureSessionId && omitUserText) {
+      const path = join(cwd, "projects", NATIVE_TEXT_PROJECT, `${fixtureSessionId}.jsonl`);
+      const missing = omitUserText;
+      child.once("exit", () => {
+        const transcript = readFileSync(path, "utf8");
+        const remaining = transcript.split("\n").filter((line) => {
+          if (!line || JSON.parse(line).type !== "user" || !line.includes(missing)) return true;
+          removedUserRecords.push(missing);
+          return false;
+        });
+        writeFileSync(path, remaining.join("\n"), "utf8");
+      });
+    }
+    spawned.push({ cwd, pid: child.pid });
+    return child;
+  };
+  let previous: NativeTextSessionSnapshot | undefined;
+  const onCandidate = vi.fn((snapshot: NativeTextSessionSnapshot) => {
+    previous = snapshot;
+  });
+  const scope = {
+    spaceId: "space",
+    ownerId: "owner",
+    profileRevision: "profile-v1",
+    mode: "new" as const,
+    onCandidate,
+  };
+  const first = {
+    ...request("native-a", "fixture-key"),
+    model: {
+      ...request("native-a", "fixture-key").model,
+      billing: "api_key" as const,
+      connectionId: "shared-fixture",
+    },
+    prompt: "Synthetic first-turn fact: lavender-checkpoint.",
+    onUsage: vi.fn(),
+  };
+  try {
+    const initialEvents = await collect(createTextRuntime(start, scope).run(first));
+    expect(initialEvents).toContainEqual({ type: "done" });
+    expect(previous).toBeDefined();
+    const snapshot = previous!;
+    const second = {
+      ...first,
+      prompt: "Recall the checkpoint.",
+      model: { ...first.model, thinkingLevel: "off" as const, maxTokens: 2048 },
+    };
+    const recoveredEvents = await collect(
+      createTextRuntime(start, { ...scope, mode: "resume", previous: snapshot }).run(second),
+    );
+    expect(recoveredEvents).toContainEqual({ type: "done" });
+    const initialUsage = initialEvents.find((event) => event.type === "usage");
+    const recoveredUsage = recoveredEvents.find((event) => event.type === "usage");
+    expect(initialUsage).toMatchObject({ accounted: true, callId: expect.any(String) });
+    expect(recoveredUsage).toMatchObject({ accounted: true, callId: expect.any(String) });
+    expect(recoveredUsage?.callId).not.toBe(initialUsage?.callId);
+    expect(first.onUsage).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ callId: recoveredUsage?.callId }),
+    );
+    const recoveredBody = seen[1]?.body;
+    expect(recoveredBody?.max_tokens).toBe(2048);
+    if (recoveredBody?.thinking !== undefined)
+      expect(recoveredBody.thinking).toMatchObject({ type: "disabled" });
+    expect(previous?.sessionId).toEqual(snapshot.sessionId);
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]?.cwd).not.toEqual(spawned[1]?.cwd);
+    expect(spawned[0]?.pid).not.toEqual(spawned[1]?.pid);
+    expect(JSON.stringify(seen[1]?.body.messages)).toContain("lavender-checkpoint");
+    expect(JSON.stringify(seen[1]?.body.messages)).toContain("Recall the checkpoint.");
+    expect(JSON.stringify(seen[1]?.body.messages)).not.toContain("Earlier answer");
+    expect(seen[1]?.body.tools ?? []).toEqual([]);
+
+    for (const [changedRequest, changedScope] of [
+      [{ ...second, botId: "different-bot" }, {}],
+      [{ ...second, threadId: "different-thread" }, {}],
+      [{ ...second, model: { ...second.model, connectionId: "different-connection" } }, {}],
+      [{ ...second, model: { ...second.model, apiKey: "rotated-key" } }, {}],
+      [second, { ownerId: "different-owner" }],
+      [second, { spaceId: "different-space" }],
+      [second, { profileRevision: "changed-profile" }],
+    ] satisfies [
+      AgentRunRequest,
+      Partial<Pick<NativeTextSessionTurn, "ownerId" | "spaceId" | "profileRevision">>,
+    ][]) {
+      await expect(
+        collect(
+          createTextRuntime(start, {
+            ...scope,
+            ...changedScope,
+            mode: "resume",
+            previous: snapshot,
+          }).run(changedRequest),
+        ),
+      ).rejects.toThrow("No other runtime was used");
+    }
+    await expect(
+      collect(
+        createTextRuntime(start, {
+          ...scope,
+          mode: "resume",
+          previous: {
+            ...snapshot,
+            transcript: snapshot.transcript.slice(0, -1),
+          },
+        }).run(second),
+      ),
+    ).rejects.toThrow("No other runtime was used");
+    await expect(
+      collect(
+        createTextRuntime(start, {
+          ...scope,
+          mode: "resume",
+          previous: {
+            ...snapshot,
+            transcript: snapshot.transcript.replace("lavender-checkpoint", "edited-checkpoint"),
+          },
+        }).run(second),
+      ),
+    ).rejects.toThrow("No other runtime was used");
+    expect(spawned).toHaveLength(2);
+    expect(onCandidate).toHaveBeenCalledTimes(2);
+    const sharedBot = {
+      ...first,
+      botId: "native-b",
+      threadId: "native-b",
+      runId: "native-b",
+      prompt: "Separate bot with the same named account.",
+    };
+    await collect(createTextRuntime(start, scope).run(sharedBot));
+    expect(previous?.sessionId).not.toBe(snapshot.sessionId);
+    expect(JSON.stringify(seen[2]?.body.messages)).not.toContain("lavender-checkpoint");
+    expect(onCandidate).toHaveBeenCalledTimes(3);
+    fixtureSessionId = snapshot.sessionId;
+    const rejected: string[] = [];
+    for (const missing of ["Recall the checkpoint.", "lavender-checkpoint"]) {
+      omitUserText = missing;
+      try {
+        await collect(
+          createTextRuntime(start, { ...scope, mode: "resume", previous: snapshot }).run(second),
+        );
+      } catch (error) {
+        expect(error).toHaveProperty(
+          "message",
+          expect.stringContaining("No other runtime was used"),
+        );
+        rejected.push(missing);
+      }
+    }
+    expect(removedUserRecords).toEqual(["Recall the checkpoint.", "lavender-checkpoint"]);
+    expect(rejected).toEqual(removedUserRecords);
+    expect(onCandidate).toHaveBeenCalledTimes(3);
+    omitUserText = undefined;
+    const outage = Object.assign(new Error("synthetic resume accounting outage"), {
+      code: "P1001",
+    });
+    const onUsage = vi.fn().mockRejectedValue(outage);
+    await expect(
+      collect(
+        createTextRuntime(start, { ...scope, mode: "resume", previous: snapshot }).run({
+          ...second,
+          onUsage,
+        }),
+      ),
+    ).rejects.toBe(outage);
+    expect(onUsage).toHaveBeenCalledOnce();
+    expect(onCandidate).toHaveBeenCalledTimes(3);
+
+    // Provider success alone is not a transcript receipt.
+    dropTranscript = true;
+    await expect(
+      collect(
+        createTextRuntime(start, { ...scope, mode: "resume", previous: snapshot }).run(second),
+      ),
+    ).rejects.toThrow("No other runtime was used");
+    expect(seen).toHaveLength(7);
+    expect(onCandidate).toHaveBeenCalledTimes(3);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 30_000);
 
 it("applies stored connection and model output limits through the native launcher", async () => {
   await withTextRuntimeFixture(async (runtime, seen) => {
